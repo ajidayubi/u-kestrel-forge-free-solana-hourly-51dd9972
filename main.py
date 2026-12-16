@@ -28,7 +28,9 @@ ADD_DIP = 0.03
 TRAIL = 0.012
 PACE_BAR = 36
 PACE_SIZE = 0.06
-MIN_ADD = 0.02
+MIN_ADD = 0.02  # ignore top-ups smaller than 2% of equity (fee churn)
+# Generous bound: fills are modelled at 5bps + impact, so this only
+# guards against buying after an extreme overnight gap.
 MAX_SLIPPAGE_BPS = 600
 
 closes = {}
