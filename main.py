@@ -184,6 +184,9 @@ def on_batch(state, batch):
                 tracked[symbol].update(entry=closes(symbol)[-1], bar=age, sleeve="shallow")
 
     # Pace keeper: guarantee the minimum-trades guardrail in a quiet window.
+    # Three 7% probes under shallow exits give six filled orders a round;
+    # a second round after the first exits clears eight even if no dip
+    # tier ever fired, and the probes double as strength participation.
     if age >= 40 and filled_orders < 8 and sum(targets.values()) <= 0.005:
         ranked = sorted(
             (s for s in symbols if ret(s, 6) is not None),
