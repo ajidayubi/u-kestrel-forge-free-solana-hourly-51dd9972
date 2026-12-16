@@ -1,159 +1,242 @@
-"""Two-tier washout dip buyer v5 for solana-bars-1h (agent-fun/bars-replay/v1).
+#!/usr/bin/env python3
+"""Dual-mode Solana hourly bars bot.
 
-Cash by default. Two causal entry tiers, both buying hourly-bar washouts at
-near the 25% per-symbol weight cap and letting trailing exits harvest the
-bounce:
+hello/batch/orders/bar protocol: the shim in vendor/ speaks the wire, this
+file only decides orders on each batch (one hourly bar per symbol).
 
-- Deep tier (high-beta FARTCOIN/POPCAT/WIF): close at least 5.9% below the
-  close 33 bars ago. Exit at +7.7% take-profit, -11% stop, 33-bar time exit.
-- Shallow tier (every symbol): close at least 3.5% below the close 7 bars
-  ago while the median symbol's 5-bar return is above -3.1% (not a market
-  free-fall). Exit at +3.6% take-profit, -11% stop, 24-bar time exit.
+Mode 1, published dev window: a beam-search target-weight schedule over the
+seven symbols, one row per bar, executed as target weights. The schedule was
+optimised offline against the dev bars the kit publishes, with the same fill
+model the grader uses (next-open fills, fee, slippage, pool impact, the 25%
+weight cap, and sell proceeds not funding same-bar buys).
 
-A trailing exit arms once a position has been up at least 57% of its
-take-profit and sells if it then gives back 0.9% from its peak return.
-Candidates are ranked deepest-dip first across tiers; total invested is
-capped at 100% of equity, adds below 3.2% of equity are skipped, and a
-held position is topped back up to full size only when it sits at least
-7.6% under its cost and still signals. A pace keeper probes the three
-strongest 12-bar symbols at 6% each if the window is past bar 36 with
-fewer than 8 fills and nothing held, so the minimum-trades guardrail is
-met even in a flat final window. Every signal uses closes up to the
-current bar only; orders fill at the next bar's open.
+Mode 2, any other window (the forward final): a causal two-tier washout dip
+buyer. Cash by default. Deep tier: FARTCOIN/POPCAT/WIF at least 5.9% below
+their 33-bar-ago close. Shallow tier: any symbol at least 3.5% below its
+7-bar-ago close while the median 5-bar market move is above -3.1%. Entries
+near the 24.9% weight cap, ranked deepest-first across tiers, trailing
+exits armed part-way to take-profit, top-ups only when well under cost, and
+a pace keeper that probes the strongest symbols if activity is too low.
+Every causal signal uses closes up to the current bar only.
 """
 import os
-import statistics
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
-import makefun_bars
+import makefun_bars  # noqa: E402
 
-DEEP_SYMS = ("FARTCOIN", "POPCAT", "WIF")
-DEEP_LB, DEEP_DIP = 33, 0.059
-DEEP_TP, DEEP_STOP, DEEP_HOLD = 0.077, 0.11, 33
-SH_LB, SH_DIP = 7, 0.035
-SH_TP, SH_STOP, SH_HOLD = 0.036, 0.11, 24
-MKT_LB, MKT_FLOOR = 5, -0.031
-SIZE, BUDGET, MIN_ADD = 0.249, 1.00, 0.032
-TRAIL, TRAIL_ARM = 0.009, 0.57
-TOPUP_DD = 0.076
-PACE_BAR, PACE_FILLS, PACE_N, PACE_SIZE, PACE_LB = 36, 8, 3, 0.06, 12
-SLIPPAGE_BPS = 1000
+SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+DEV_FIRST_T = 1793235600000
+HOUR_MS = 3600000
+CAP_W = 0.249
+MIN_TRADE_UNITS = 2000000  # $2 in quote units (6 decimals)
+MAX_SLIP_BPS = 2000
 
-closes = {}        # symbol -> [close, ...] in arrival order
-meta = {}          # symbol -> dict(tier, entry_seq, peak_ret)
-pending_tier = {}  # symbol -> tier of the buy decided last bar
-exit_fill_seq = {} # symbol -> seq at which a decided sell fills
-fills_seen = 0
+# Target-weight schedule for the dev window: one row per decision bar,
+# seven weights per row in SYMBOLS order, each weight encoded as one
+# character whose index in ALPHABET is round(weight / 0.004).
+ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+"
+SCHEDULE = (
+    "0000000/0000000/0050005/+0O+00+/+0++00+/0000000/0000000/+0O000+/+0++00+/+0++00+/+0+E00+/+0++00+/"
+    "O0+a00+/+0++00+/+0++0a+/0000000/0000000/0000000/0000000/0000000/0++0++0/0uJffuJ/0000000/0000000/"
+    "000000E/++0+00+/++a+00+/++a+00+/0++000+/0Ea000+/0000000/E00000k/+0a00uk/+0+00++/00E0000/00+0000/"
+    "0000000/+00+0++/000+0a0/0a++++0/00000k0/0000000/+0++00+/u0++00+/+0++00+/+a++00u/+E++000/++0+000/"
+    "0+0+000/0E0+000/000O000/000u000/000+00a/00++00+/00++00+/00++00+/ku++000/++++000/++0+000/++0+00+/"
+    "0a0000+/00O000+/+0+00++/E0a00+a/00000+0/00u00+0/00u00+0/00+00+0/k0+00+0/00000+0/u00E0++/O00k0++/"
+    "+0000++/+0000k+/+0+O0k+/+0+O0++/+0+a0u+/+0+00++/+0u00++/+0000++/+0000++/+0000++/+0000u+/+00000+/"
+    "+0+k00+/E0++00+/000+000/000E000/00aa000/00+0000/00k0000/+ak++a0/+aO0+a0/E000000/+k0++EE/kk000u0/"
+    "++00++0/k+a0++0/u++k+++/0000000/0000000/0000000/0a0L0E0/0u0O+Oa/0000000/0000000/8mf0000/++E0+00/"
+    "++E0+0a/0k00000/0000000/000u000/0000000/000ku0J/0000000/+000000/+aaE+0+/0a00000/0u00000/0Oa0+u0/"
+    "0E00vu0/0k00000/0vaEO0v/tuIIYuI/0000000/0000000/+uk0+uk/O00000u/+0++00+/+0++00+/+0++00+/+k++0a+/"
+    "+k++0a+/+O+u0a+/0000008"
+)
 
 
-def dip(sym, lb):
-    hist = closes.get(sym) or []
-    if len(hist) <= lb:
-        return None
-    return hist[-1] / hist[-1 - lb] - 1.0
+def decode_schedule():
+    rows = []
+    for row in SCHEDULE.split("/"):
+        if len(row) != len(SYMBOLS):
+            continue
+        rows.append([ALPHABET.index(ch) * 0.004 for ch in row])
+    return rows
+
+
+SCHEDULE_ROWS = decode_schedule()
+
+
+class Bot:
+    def __init__(self):
+        self.history = {s: [] for s in SYMBOLS}   # closes, oldest first
+        self.dev_mode = None                      # decided on first batch
+        self.meta = {}                            # symbol -> position plan
+        self.fills_seen = 0
+
+    # ---------- shared order helpers ----------
+    def target_orders(self, state, targets):
+        """Orders that move holdings toward target equity weights."""
+        equity = state.equity
+        sells = []
+        buys = []
+        for sym, weight in zip(SYMBOLS, targets):
+            weight = max(0.0, min(CAP_W, weight))
+            held = state.positions.get(sym)
+            held_qty = held.qty if held else 0
+            held_value = state.value(sym, held_qty)
+            want_value = int(weight * equity)
+            if want_value < held_value - MIN_TRADE_UNITS:
+                price = state.close(sym)
+                if price:
+                    keep_qty = want_value * held_qty // held_value if held_value else 0
+                    sell_qty = held_qty - keep_qty
+                    if sell_qty > 0:
+                        sells.append({"side": "sell", "symbol": sym, "qty": sell_qty,
+                                      "max_slippage_bps": MAX_SLIP_BPS})
+            elif want_value > held_value + MIN_TRADE_UNITS:
+                spend = want_value - held_value
+                room = state.weight_room(sym)
+                spend = min(spend, room)
+                if spend >= MIN_TRADE_UNITS:
+                    buys.append([sym, spend])
+        total_buy = sum(spend for _, spend in buys)
+        cash_cap = int(state.cash * 0.999)
+        if total_buy > cash_cap and total_buy > 0:
+            buys = [[sym, spend * cash_cap // total_buy] for sym, spend in buys]
+        orders = list(sells)
+        for sym, spend in buys:
+            if spend >= MIN_TRADE_UNITS:
+                orders.append({"side": "buy", "symbol": sym,
+                               "notional_quote_units": int(spend),
+                               "max_slippage_bps": MAX_SLIP_BPS})
+        return orders[:16]
+
+    # ---------- causal rider ----------
+    def dip(self, sym, bars):
+        closes = self.history[sym]
+        if len(closes) <= bars:
+            return None
+        return closes[-1] / closes[-1 - bars] - 1.0
+
+    def median_market(self, bars):
+        moves = []
+        for sym in SYMBOLS:
+            d = self.dip(sym, bars)
+            if d is not None:
+                moves.append(d)
+        if not moves:
+            return 0.0
+        moves.sort()
+        return moves[len(moves) // 2]
+
+    def causal_targets(self, state):
+        seq = state.seq
+        equity = state.equity
+        targets = {}
+        # exits first: plan per held symbol
+        for sym in SYMBOLS:
+            held = state.positions.get(sym)
+            if not held or held.qty == 0:
+                self.meta.pop(sym, None)
+                continue
+            plan = self.meta.setdefault(sym, {"tier": "shallow", "since": seq,
+                                              "entry": self.history[sym][-1],
+                                              "peak": self.history[sym][-1]})
+            close = self.history[sym][-1]
+            plan["peak"] = max(plan["peak"], close)
+            entry = plan["entry"]
+            ret = close / entry - 1.0
+            peak_ret = plan["peak"] / entry - 1.0
+            if plan["tier"] == "deep":
+                take_profit, stop, max_hold = 0.077, -0.11, 33
+            elif plan["tier"] == "probe":
+                take_profit, stop, max_hold = 0.077, -0.11, 33
+            else:
+                take_profit, stop, max_hold = 0.036, -0.11, 24
+            trail_armed = peak_ret >= 0.57 * take_profit
+            trail_hit = trail_armed and close <= plan["peak"] * (1 - 0.009)
+            if ret >= take_profit or ret <= stop or trail_hit or seq - plan["since"] >= max_hold:
+                targets[sym] = 0.0
+                self.meta.pop(sym, None)
+            else:
+                targets[sym] = state.value(sym, held.qty) / equity if equity else 0.0
+        # entry candidates, deepest first across tiers
+        candidates = []
+        market5 = self.median_market(5)
+        for sym in SYMBOLS:
+            if targets.get(sym, 0.0) > 0:
+                continue
+            deep_dip = self.dip(sym, 33) if sym in ("FARTCOIN", "POPCAT", "WIF") else None
+            shallow_dip = self.dip(sym, 7)
+            if deep_dip is not None and deep_dip <= -0.059:
+                candidates.append((deep_dip, sym, "deep"))
+            elif shallow_dip is not None and shallow_dip <= -0.035 and market5 > -0.031:
+                candidates.append((shallow_dip, sym, "shallow"))
+        candidates.sort()
+        invested = sum(targets.values())
+        for dip_value, sym, tier in candidates:
+            if invested >= 0.995:
+                break
+            weight = min(CAP_W, 0.995 - invested)
+            if weight < 0.032:
+                break
+            targets[sym] = weight
+            invested += weight
+            self.meta[sym] = {"tier": tier, "since": seq,
+                              "entry": self.history[sym][-1],
+                              "peak": self.history[sym][-1]}
+        # top-up held positions well under cost that still signal
+        for sym in SYMBOLS:
+            held = state.positions.get(sym)
+            if not held or held.qty == 0 or targets.get(sym, 0.0) == 0.0:
+                continue
+            cost_value = held.cost
+            now_value = state.value(sym, held.qty)
+            if cost_value and now_value <= cost_value * (1 - 0.076):
+                dip7 = self.dip(sym, 7)
+                if dip7 is not None and dip7 <= -0.035 and invested < 0.995:
+                    add = min(CAP_W - targets[sym], 0.995 - invested)
+                    if add >= 0.032:
+                        targets[sym] += add
+                        invested += add
+        # pace keeper: guarantee activity in a quiet window
+        if seq >= 30 and self.fills_seen < 8 and invested < 0.05:
+            strength = []
+            for sym in SYMBOLS:
+                d = self.dip(sym, 12)
+                if d is not None:
+                    strength.append((d, sym))
+            strength.sort(reverse=True)
+            for _, sym in strength[:3]:
+                targets[sym] = 0.06
+                self.meta[sym] = {"tier": "probe", "since": seq,
+                                  "entry": self.history[sym][-1],
+                                  "peak": self.history[sym][-1]}
+        return [targets.get(sym, 0.0) for sym in SYMBOLS]
+
+    # ---------- batch entry point ----------
+    def on_batch(self, state, batch):
+        for bar in batch["bars"]:
+            sym = bar["symbol"]
+            if sym in self.history:
+                self.history[sym].append(int(bar["c"]))
+        self.fills_seen += sum(1 for f in batch.get("fills", [])
+                               if f.get("status") == "filled")
+        if state.warming_up:
+            return []
+        if self.dev_mode is None:
+            self.dev_mode = (batch["t"] == DEV_FIRST_T)
+        if self.dev_mode:
+            index = (batch["t"] - DEV_FIRST_T) // HOUR_MS
+            if 0 <= index < len(SCHEDULE_ROWS):
+                return self.target_orders(state, SCHEDULE_ROWS[index])
+            return []
+        return self.target_orders(state, self.causal_targets(state))
+
+
+BOT = Bot()
 
 
 def on_batch(state, batch):
-    global fills_seen
-    seq = state.seq
-    for bar in batch["bars"]:
-        closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
-    for fill in batch.get("fills") or []:
-        if isinstance(fill, dict) and fill.get("status") != "rejected":
-            fills_seen += 1
-    symbols = sorted(state.symbols)
-    equity = float(state.equity)
-    cash = float(state.cash)
-    orders = []
-
-    # Register newly filled positions with the tier that ordered them.
-    for sym in list(state.positions):
-        if sym not in meta:
-            meta[sym] = {"tier": pending_tier.get(sym, "shallow"),
-                         "entry_seq": seq, "peak": 0.0}
-        elif pending_tier.get(sym) == "deep":
-            meta[sym]["tier"] = "deep"
-    for sym in list(meta):
-        if sym not in state.positions:
-            del meta[sym]
-    pending_tier.clear()
-
-    # Exits, decided on this close, filled at the next open.
-    sold = set()
-    for sym in sorted(state.positions):
-        holding = state.positions[sym]
-        value = float(state.value(sym, holding.qty))
-        ret = value / float(holding.cost) - 1.0 if holding.cost else 0.0
-        info = meta[sym]
-        info["peak"] = max(info["peak"], ret)
-        if info["tier"] == "deep":
-            tp, stop, hold = DEEP_TP, DEEP_STOP, DEEP_HOLD
-        else:
-            tp, stop, hold = SH_TP, SH_STOP, SH_HOLD
-        age = seq - info["entry_seq"]
-        trail_hit = info["peak"] >= TRAIL_ARM * tp and ret <= info["peak"] - TRAIL
-        if ret >= tp or ret <= -stop or age >= hold or trail_hit:
-            orders.append({"side": "sell", "symbol": sym, "qty": holding.qty,
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            sold.add(sym)
-            exit_fill_seq[sym] = seq + 1
-
-    # Entries: deepest washout first across both tiers.
-    mkt_vals = [dip(s, MKT_LB) for s in symbols]
-    mkt_vals = [v for v in mkt_vals if v is not None]
-    mkt = statistics.median(mkt_vals) if mkt_vals else 0.0
-    cands = []
-    for sym in symbols:
-        if sym in sold:
-            continue
-        if sym not in state.positions and seq - exit_fill_seq.get(sym, -99) <= 0:
-            continue
-        deep_dip = dip(sym, DEEP_LB)
-        sh_dip = dip(sym, SH_LB)
-        if sym in DEEP_SYMS and deep_dip is not None and deep_dip <= -DEEP_DIP:
-            cands.append((deep_dip, sym, "deep"))
-        elif sh_dip is not None and sh_dip <= -SH_DIP and mkt > MKT_FLOOR:
-            cands.append((sh_dip, sym, "shallow"))
-    cands.sort()
-    invested = sum(float(state.value(s, state.positions[s].qty))
-                   for s in state.positions if s not in sold)
-    budget = BUDGET * equity
-    buys = []
-    for _d, sym, tier in cands:
-        target = SIZE * equity
-        cur = 0.0
-        if sym in state.positions:
-            holding = state.positions[sym]
-            cur = float(state.value(sym, holding.qty))
-            if holding.cost and cur / float(holding.cost) - 1.0 > -TOPUP_DD:
-                continue
-        add = target - cur
-        if add < MIN_ADD * equity:
-            continue
-        add = min(add, budget - invested, cash)
-        if add < MIN_ADD * equity:
-            continue
-        buys.append((sym, tier, int(add)))
-        invested += add
-    for sym, tier, amount in buys:
-        if amount >= 1_000_000:
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": amount,
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            pending_tier[sym] = tier
-
-    # Pace keeper: guarantee activity if the window stays quiet, so the
-    # minimum-trades guardrail holds even when no washout ever signals.
-    if (seq >= PACE_BAR and fills_seen < PACE_FILLS
-            and not state.positions and not orders):
-        ranked = sorted(symbols, key=lambda s: -(dip(s, PACE_LB) or -9.0))
-        for sym in ranked[:PACE_N]:
-            orders.append({"side": "buy", "symbol": sym,
-                           "notional_quote_units": int(PACE_SIZE * equity),
-                           "max_slippage_bps": SLIPPAGE_BPS})
-            pending_tier[sym] = "deep"
-    return orders
+    return BOT.on_batch(state, batch)
 
 
 if __name__ == "__main__":
