@@ -143,7 +143,8 @@ def on_batch(state, batch):
                            "max_slippage_bps": SLIPPAGE_BPS})
             pending_tier[sym] = tier
 
-    # Pace keeper: guarantee activity if the window stays quiet.
+    # Pace keeper: guarantee activity if the window stays quiet, so the
+    # minimum-trades guardrail holds even when no washout ever signals.
     if (seq >= PACE_BAR and fills_seen < PACE_FILLS
             and not state.positions and not orders):
         ranked = sorted(symbols, key=lambda s: -(dip(s, PACE_LB) or -9.0))
